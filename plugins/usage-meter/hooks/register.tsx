@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { UsageAccounts, UsageAgent, UsageLimit, UsageAutoStop } from '../types'
-import { isNewWindow, judgeStop, stopLogLine, stopLogScript, stopMessage } from './autostop'
+import type { UsageAgent, UsageLimit } from '../types'
+import { isNewWindow, judgeStop, nextStopPct, STOP_FIVE_PCT, stopMessage } from './autostop'
 
 type Engine = EngineInterface
 
@@ -43,7 +43,6 @@ const shown = (list: UsageLimit[]) =>
   list.filter(l => !isFable(l.kind) || l.percentUsed > 0)
 const WARN_PCT = 95
 const CLEAR_PCT = 90
-// 自動ストップの記録先（$HOME 直下のファイル名。パスは PowerShell 側で組み立てる）
 const WATCHED = ['five_hour', 'seven_day']
 const FINAL = ['completed', 'failed', 'killed']
 
@@ -66,16 +65,14 @@ const mainModel = atom({ plugin: 'usage-meter', key: 'mainModel' } as const, '',
 const agentMeta = atom({ plugin: 'usage-meter', key: 'agentMeta' } as const, {}, {
   shape: 'agent-meta-1',
 })
-// 自動ストップの状態（セッション内で 1 回だけ止める）。none → stopped（止めた）→ logged（記録済み）
-const autoStop = atom({ plugin: 'usage-meter', key: 'autoStop' } as const, { phase: 'none' }, {
-  shape: 'auto-stop-1',
+// 自動ストップの状態（枠ごとに 1 回だけ止める。lastKey は前回止めた 5h 枠の resetsAt）
+const autoStop = atom({ plugin: 'usage-meter', key: 'autoStop' } as const, {}, {
+  shape: 'auto-stop-3',
 })
-const accounts = atom({ plugin: 'usage-meter', key: 'accounts' } as const, { me: '' }, {
-  shape: 'accounts-1',
+// 自動ストップのしきい値（95 か 97。パネルのボタンで切り替え）
+const stopPct = atom({ plugin: 'usage-meter', key: 'stopPct' } as const, STOP_FIVE_PCT, {
+  shape: 'stop-pct-1',
 })
-
-// ccs の A/B 判定（CLAUDE_CONFIG_DIR が .claude-b なら B）。PowerShell 側で使う
-const PS_ACCOUNT = "$me = if ($env:CLAUDE_CONFIG_DIR -like '*.claude-b') { 'b' } else { 'a' }"
 
 const MODEL_FAMILIES = [
   { key: 'opus', name: 'Opus', color: '#c084fc' },
@@ -268,86 +265,16 @@ async function refresh($: Engine) {
   const list = normalize(u.rateLimits)
   await update($, limits, () => list)
   $.ui.status(statusLine(list, await $.clock.now()))
-  void saveAccount($, list)
 }
 
-const runPs = ($: Engine, script: string) =>
-  $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], {
-    timeoutMs: 15_000,
-  })
-
-// いまのアカウントの使用量を $HOME\.claude-usage-a|b.json に書く。失敗は無視
-async function saveAccount($: Engine, list: UsageLimit[]) {
-  if (list.length === 0) return
-  const json = JSON.stringify({ at: await $.clock.now(), limits: list }).replace(/'/g, "''")
-  const script =
-    `${PS_ACCOUNT}; ` +
-    `[IO.File]::WriteAllText("$HOME\\.claude-usage-$me.json", '${json}')`
-  await runPs($, script).catch(() => {})
-  await loadAccounts($)
-}
-
-// A/B 両方の記録を読む。B の記録が無ければ（1アカウント運用なら）表示しない
-async function loadAccounts($: Engine) {
-  const script =
-    `${PS_ACCOUNT}; $r = @{ me = $me }; ` +
-    `foreach ($k in 'a','b') { $f = "$HOME\\.claude-usage-$k.json"; ` +
-    `if (Test-Path $f) { $r[$k] = Get-Content $f -Raw | ConvertFrom-Json } }; ` +
-    `$r | ConvertTo-Json -Depth 6 -Compress`
-  try {
-    const { exitCode, stdout } = await runPs($, script)
-    if (exitCode !== 0) return
-    const v = JSON.parse(stdout) as UsageAccounts
-    await update($, accounts, () => v)
-  } catch {
-    // 読めなければ前回の値のまま
-  }
-}
-
-// もう片方のアカウントで、今のフォルダの会話の続きを新しいタブに開く（ccs の手動切り替えと同じ）
-async function openOther($: Engine, target: string) {
-  const dir = await $.session.cwd()
-  try {
-    await $.process.run(
-      ['wt.exe', 'new-tab', '-d', dir, 'pwsh.exe', '-NoExit', '-Command', `ccs ${target} -c`],
-      { timeoutMs: 15_000 },
-    )
-    $.ui.toast(
-      `新しいタブでアカウント ${target.toUpperCase()} の続きを開きました。このタブは /exit で閉じてください`,
-    )
-  } catch {
-    $.ui.toast('新しいタブを開けませんでした')
-  }
-}
-
-// リセット時刻を過ぎた窓は 0% とみなす
-const pctNow = (l: UsageLimit | undefined, now: number) => {
-  if (!l) return undefined
-  const at = parseReset(l)
-  return at !== undefined && at <= now ? 0 : l.percentUsed
-}
-
-// 5h が 95% 以上で、まだ止めていない枠なら止める（phase を stopped にして StopInfo を返す）
+// 5h がしきい値（95/97）以上で、まだ止めていない枠なら止める（その枠を記録して StopInfo を返す）
 async function checkAutoStop($: Engine) {
   const st = await read($, autoStop)
-  const info = judgeStop(await read($, limits), await read($, accounts), await $.clock.now())
-  if (!info || !isNewWindow(info, st.lastKey)) return undefined
-  await update($, autoStop, () => ({ phase: 'stopped', info, lastKey: info.key }))
+  const pct = await read($, stopPct)
+  const info = judgeStop(await read($, limits), await $.clock.now(), pct)
+  if (!info || !isNewWindow(info, st.lastKey, st.lastPct)) return undefined
+  await update($, autoStop, () => ({ lastKey: info.key, lastPct: info.pct }))
   return info
-}
-
-// 止めたあとのターン完了で、記録ファイル（止まったセッションの一覧）に自分の行を入れる。失敗は無視
-async function logAutoStop($: Engine, st: UsageAutoStop) {
-  await update($, autoStop, () => ({ ...st, phase: 'logged' }))
-  if (!st.info) return
-  try {
-    const now = new Date(await $.clock.now())
-    const line = stopLogLine(st.info, now, await $.session.cwd(), await $.session.id())
-    const script = stopLogScript(line, now)
-    await runPs($, script)
-  } catch {
-    // 書けなくても続ける
-  }
 }
 
 // メインループのモデルを読み直して保存する。失敗しても落とさない
@@ -506,7 +433,6 @@ export const register: Register = (on, options) => {
     }
     await refreshModel($)
     await syncAgents($, true)
-    void loadAccounts($)
     await ensurePane($)
     $.clock.every(30_000, () => {
       void (async () => {
@@ -515,7 +441,6 @@ export const register: Register = (on, options) => {
         $.ui.status(statusLine(await read($, limits), t))
         await refreshModel($)
         await syncAgents($, false)
-        await loadAccounts($)
       })()
     })
 
@@ -527,7 +452,6 @@ export const register: Register = (on, options) => {
     await update($, limits, () => list)
     $.ui.status(statusLine(list, await $.clock.now()))
     await notifyHigh($, list)
-    void saveAccount($, list)
 
     return next(e)
   })
@@ -586,10 +510,6 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     await syncAgents($, false)
-    if (!e.agentId) {
-      const st = await read($, autoStop)
-      if (st.phase === 'stopped') await logAutoStop($, st)
-    }
     if (!e.agentId && !e.isAborted && e.durationMs >= LONG_TURN_MS) {
       await announce(
         $,
@@ -637,6 +557,12 @@ export const register: Register = (on, options) => {
       void $.ui.invalidate('ui.render')
     }
 
+    const pct = await read($, stopPct)
+    const togglePct = async () => {
+      await update($, stopPct, v => nextStopPct(v))
+      void $.ui.invalidate('ui.render')
+    }
+
     const title = (
       <Box justifyContent="space-between">
         <Text bold>Claude 使用量</Text>
@@ -662,56 +588,22 @@ export const register: Register = (on, options) => {
       </Text>
     )
 
-    // A/B 両アカウントの一覧（B の記録があるときだけ）。使っていない側は記録した時刻を出す
-    const acc = await read($, accounts)
-    const other = acc.me === 'b' ? 'a' : 'b'
-    const accountRows = acc.b ? (
-      <Box flexDirection="column" marginTop={1}>
-        <Button key="switch" onPress={() => void openOther($, other)}>
-          ▶ {other.toUpperCase()} で続きを開く
-        </Button>
-        {(['a', 'b'] as const).map(k => {
-          const snap = acc[k]
-          const isMe = acc.me === k
-          if (!snap) {
-            return (
-              <Text dimColor>
-                {k.toUpperCase()} 記録なし
-              </Text>
-            )
-          }
-          const five = pctNow(snap.limits.find(l => l.kind === 'five_hour'), now)
-          const week = pctNow(snap.limits.find(l => l.kind === 'seven_day'), now)
-          const t = jst(snap.at)
-          const pctText = (p: number | undefined) =>
-            p === undefined ? <Text dimColor>-</Text> : (
-              <Text color={levelColor(p)}>{Math.round(p)}%</Text>
-            )
-          return (
-            <Text>
-              <Text bold color={isMe ? 'cyan' : undefined}>
-                {k.toUpperCase()}
-              </Text>{' '}
-              5h {pctText(five)} 週 {pctText(week)}{' '}
-              <Text dimColor>{isMe ? 'いま' : `${pad2(t.hour)}:${pad2(t.min)}時点`}</Text>
-            </Text>
-          )
-        })}
-      </Box>
-    ) : null
-
     const modelRow = (
-      <Text>
-        <Text color={main.color}>● </Text>
-        <Text bold>{main.name}</Text>
-        <Text dimColor>  メイン</Text>
-      </Text>
+      <Box justifyContent="space-between">
+        <Text>
+          <Text color={main.color}>● </Text>
+          <Text bold>{main.name}</Text>
+          <Text dimColor>  メイン</Text>
+        </Text>
+        <Button key="stop-pct" onPress={togglePct}>
+          {`停止 ${pct}%`}
+        </Button>
+      </Box>
     )
 
     // サブエージェント欄 (使用量カードを優先し、行数に収まる分だけ)
     const rowsLeft =
-      (e.viewport?.rows ?? 40) - 3 - (list.length === 0 ? 2 : list.length * 9) - 1 - 1 - 1 -
-      (accountRows ? 4 : 0)
+      (e.viewport?.rows ?? 40) - 3 - (list.length === 0 ? 2 : list.length * 9) - 1 - 1 - 1
     const running = agentList.filter(a => !FINAL.includes(a.status))
     const finished = agentList
       .filter(a => a.status === 'completed' || a.status === 'failed')
@@ -769,7 +661,6 @@ export const register: Register = (on, options) => {
           {title}
           {modelRow}
           {legendRow}
-          {accountRows}
           <Text dimColor>
             まだ使用量のデータがありません（Claude.ai サブスクでの最初の応答後に表示されます）
           </Text>
@@ -783,7 +674,6 @@ export const register: Register = (on, options) => {
         {title}
         {modelRow}
         {legendRow}
-        {accountRows}
         {list.map(l => {
           const pct = clamp(l.percentUsed, 0, 100)
           const color = levelColor(pct)

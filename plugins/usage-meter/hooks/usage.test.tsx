@@ -1,14 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import {
-  hasRoom,
-  isNewWindow,
-  judgeStop,
-  mergeStopLog,
-  parseStopLine,
-  STOP_LOG_HEADER,
-  stopLogLine,
-  stopMessage,
-} from './autostop'
+import { isNewWindow, judgeStop, nextStopPct, stopMessage } from './autostop'
 
 const PANE = {
   plugin: 'usage-meter',
@@ -156,108 +147,68 @@ const mine = (five: number, week = 10, r5 = future) => [
   { kind: 'five_hour', percentUsed: five, resetsAt: r5 },
   { kind: 'seven_day', percentUsed: week, resetsAt: future },
 ]
-const other = (five: number, week: number, r5 = future, rw = future) => ({
-  at: NOW,
-  limits: [
-    { kind: 'five_hour', percentUsed: five, resetsAt: r5 },
-    { kind: 'seven_day', percentUsed: week, resetsAt: rw },
-  ],
-})
 
 test('自動ストップ: 5h 95 ちょうどで止め、94.9 では止めない', async () => {
-  const acc = { me: 'a', b: other(10, 10) }
-  expect(judgeStop(mine(95), acc, NOW)).toMatchObject({ me: 'a', five: 95, key: future })
-  expect(judgeStop(mine(94.9), acc, NOW)).toBeUndefined()
+  expect(judgeStop(mine(95), NOW)).toMatchObject({ five: 95, key: future })
+  expect(judgeStop(mine(94.9), NOW)).toBeUndefined()
   // 週間 100% でも 5h が低ければ止めない
-  expect(judgeStop(mine(50, 100), acc, NOW)).toBeUndefined()
+  expect(judgeStop(mine(50, 100), NOW)).toBeUndefined()
 })
 
 test('自動ストップ: リセット済みの 5h は 0 扱い', async () => {
-  expect(judgeStop(mine(99, 10, past), { me: 'a' }, NOW)).toBeUndefined()
-  expect(judgeStop([], { me: 'a' }, NOW)).toBeUndefined()
-  expect(judgeStop(mine(99), { me: '' }, NOW)).toBeUndefined()
+  expect(judgeStop(mine(99, 10, past), NOW)).toBeUndefined()
+  expect(judgeStop([], NOW)).toBeUndefined()
 })
 
-test('自動ストップ: 余裕あり（もう片方 5h 95 / 週 85 ちょうどは余裕あり）', async () => {
-  const push = (o: ReturnType<typeof other> | undefined) =>
-    hasRoom(judgeStop(mine(97), { me: 'a', ...(o ? { b: o } : {}) }, NOW)!)
-  expect(push(other(95, 85))).toBe(true)
-  expect(push(other(96, 85))).toBe(false)
-  expect(push(other(50, 86))).toBe(false)
-  // もう片方がリセット済みなら 0 扱いで送る
-  expect(push(other(99, 99, past, past))).toBe(true)
-  // 記録なしは止めるが余裕ありとは書かない
-  const none = judgeStop(mine(97), { me: 'a' }, NOW)!
-  expect(none.otherFive).toBeUndefined()
-  expect(hasRoom(none)).toBe(false)
-  expect(stopMessage(none)).toBe('いったんストップ（5時間 97% に到達）')
+test('自動ストップ: 文面', async () => {
+  expect(stopMessage(judgeStop(mine(97), NOW)!)).toBe('いったんストップ（5時間 97% に到達）')
 })
 
 test('自動ストップ: 同じ枠では 2 回止めず、枠が変われば再び止める', async () => {
-  const a = judgeStop(mine(96), { me: 'a' }, NOW)!
+  const a = judgeStop(mine(96), NOW)!
   expect(isNewWindow(a, undefined)).toBe(true)
   expect(isNewWindow(a, a.key)).toBe(false)
-  const next = judgeStop(mine(96, 10, future2), { me: 'a' }, NOW)!
+  const next = judgeStop(mine(96, 10, future2), NOW)!
   expect(isNewWindow(next, a.key)).toBe(true)
 })
 
-test('自動ストップ: 文面と記録の中身（B 視点・記録なしは -）', async () => {
-  const info = judgeStop(mine(96, 30), { me: 'b', a: other(20, 40) }, NOW)!
-  expect(stopMessage(info)).toBe('いったんストップ（5時間 96% に到達。A に余裕あり：5h 20% / 週 40%）')
-  const line = stopLogLine(info, new Date(2026, 0, 2, 3, 4, 5), 'C:/x', 'sid')
-  expect(line.split('\t')).toEqual([
-    '2026-01-02 03:04',
-    'account=B',
-    '5h=96%',
-    'week=30%',
-    'other_5h=20%',
-    'other_week=40%',
-    'cwd=C:/x',
-    'session=sid',
-  ])
-  const bare = stopLogLine(judgeStop(mine(96), { me: 'a' }, NOW)!, new Date(2026, 0, 2), 'c', '')
-  expect(bare).toContain('other_5h=-\tother_week=-')
-  expect(bare.endsWith('session=-')).toBe(true)
+test('自動ストップ: しきい値 97 では 96% で止めず 97% で止める', async () => {
+  expect(judgeStop(mine(96), NOW, 97)).toBeUndefined()
+  expect(judgeStop(mine(96.9), NOW, 97)).toBeUndefined()
+  expect(judgeStop(mine(97), NOW, 97)).toMatchObject({ five: 97, pct: 97 })
+  // 既定は 95
+  expect(judgeStop(mine(95), NOW)).toMatchObject({ pct: 95 })
 })
 
-test('自動ストップ: もう片方の記録が読めていない間は tool.call を止めない', async ($, on) => {
+test('自動ストップ: 95 で止めた後 97 に上げたら 97 到達で再度止める', async () => {
+  const a = judgeStop(mine(95), NOW, 95)!
+  expect(isNewWindow(a, a.key, a.pct)).toBe(false)
+  const b = judgeStop(mine(97), NOW, 97)!
+  expect(isNewWindow(b, a.key, a.pct)).toBe(true)
+  // 97 で止めた後に 95 へ下げても、同じ枠では止め直さない
+  const c = judgeStop(mine(97), NOW, 95)!
+  expect(isNewWindow(c, b.key, b.pct)).toBe(false)
+})
+
+test('自動ストップ: しきい値ボタンは 95 ↔ 97', async () => {
+  expect(nextStopPct(95)).toBe(97)
+  expect(nextStopPct(97)).toBe(95)
+})
+
+test('自動ストップ: 5h 97% の最初のツール呼び出しを止め、同じ枠では 2 回目は通す', async ($, on) => {
   mock.clock(on, { now: NOW })
   mock.store(on)
   on('ui.toast', () => ({ value: undefined }))
+  on('ui.notify', () => ({ value: {} as never }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '' } as never }))
   on('ui.status', () => ({ value: undefined }))
   on('agent.list', () => ({ value: [] }))
   on('session.measure', () => ({ changed: [] }))
   on('tool.call', () => ({ result: 'ok' }) as never)
   await $.session.measure({ rateLimits: mine(97) } as never)
   const call = { tool: 'Bash', input: { command: 'ls' } } as never
-  // accounts.me が空の間は判定しない
+  expect('deny' in (await $.tool.call(call))).toBe(true)
   expect('deny' in (await $.tool.call(call))).toBe(false)
-})
-
-const L = (at: Date, sid: string, acc = 'a') =>
-  stopLogLine(judgeStop(mine(96), { me: acc as 'a' }, NOW)!, at, 'C:/w', sid)
-
-test('停止記録: 同じセッションは置き換え・別セッションは追加', async () => {
-  const now = new Date(2026, 0, 2, 12, 0)
-  const t1 = L(new Date(2026, 0, 2, 10, 0), 's1')
-  const t2 = L(new Date(2026, 0, 2, 11, 0), 's2')
-  let txt = mergeStopLog('', t1, now)
-  txt = mergeStopLog(txt, t2, now)
-  expect(txt.split('\n')).toEqual([STOP_LOG_HEADER, t1, t2, ''])
-  const t1b = L(new Date(2026, 0, 2, 11, 30), 's1', 'b')
-  expect(mergeStopLog(txt, t1b, now).split('\n')).toEqual([STOP_LOG_HEADER, t2, t1b, ''])
-})
-
-test('停止記録: 24 時間より古い行・# 行・おかしな行は消える', async () => {
-  const now = new Date(2026, 0, 3, 12, 0)
-  const old = L(new Date(2026, 0, 2, 11, 59), 'old')
-  const edge = L(new Date(2026, 0, 2, 12, 0), 'edge')
-  const bad = ['garbage', '2026-01-03 10:00\taccount=A', 'xx\tsession=z', ''].join('\n')
-  const fresh = L(new Date(2026, 0, 3, 9, 0), 'fresh')
-  const out = mergeStopLog(`# x\n${old}\n${edge}\n${bad}\n${fresh}\r\n`, L(now, 'n'), now)
-  expect(out.split('\n')).toEqual([STOP_LOG_HEADER, edge, fresh, L(now, 'n'), ''])
-  expect(parseStopLine('# c')).toBeUndefined()
-  expect(parseStopLine(fresh)?.session).toBe('fresh')
 })
 
 test('Fable 枠は 0% の間は出さず、使ってから出す', async ($, on) => {
