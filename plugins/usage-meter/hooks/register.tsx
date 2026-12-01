@@ -1,8 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { UsageAgent, UsageLimit } from '../types'
+import type { UsageAgent, UsageLimit, UsageProgress } from '../types'
 import { isNewWindow, judgeStop, nextStopPct, STOP_FIVE_PCT, stopMessage } from './autostop'
+import {
+  charWidth,
+  colWidth,
+  finishTurn,
+  noteTool,
+  plainText,
+  segments,
+  setWaiting,
+  startTurn,
+} from './progress'
+import type { ProgressDot } from './progress'
 
 type Engine = EngineInterface
 
@@ -72,6 +83,13 @@ const autoStop = atom({ plugin: 'usage-meter', key: 'autoStop' } as const, {}, {
 // 自動ストップのしきい値（95 か 97。パネルのボタンで切り替え）
 const stopPct = atom({ plugin: 'usage-meter', key: 'stopPct' } as const, STOP_FIVE_PCT, {
   shape: 'stop-pct-1',
+})
+// いまの進捗（ステータス行の右側）と、その点滅の表
+const progress = atom({ plugin: 'usage-meter', key: 'progress' } as const, { state: 'none', trail: [] }, {
+  shape: 'progress-1',
+})
+const blink = atom({ plugin: 'usage-meter', key: 'blink' } as const, true, {
+  shape: 'blink-1',
 })
 
 const MODEL_FAMILIES = [
@@ -202,15 +220,6 @@ const durationText = (ms: number) => {
 }
 
 // 全角を 2 列として数え、max 列に収まるよう末尾を「…」で切る
-const charWidth = (ch: string) => ((ch.codePointAt(0) ?? 0) >= 0x2e80 ? 2 : 1)
-
-// 表示幅（全角 2 列）
-const colWidth = (text: string) => {
-  let w = 0
-  for (const ch of text) w += charWidth(ch)
-  return w
-}
-
 const cut = (text: string, max: number) => {
   let w = 0
   let out = ''
@@ -260,11 +269,70 @@ const statusLine = (list: UsageLimit[], now: number): string | undefined => {
   return parts.length ? parts.join(' │ ') : undefined
 }
 
+// 端末の StatusLine に自分で描けているか（描けているあいだはピン留めしない）
+let drawsStatusLine = false
+let blinkTimer: ReturnType<Engine['clock']['every']> | undefined
+
+const isRunningAgent = (a: UsageAgent) => !FINAL.includes(a.status)
+
+// 進捗の印に出すサブエージェント: 実行中のもの全部＋このターンで終わったもの
+function dotsOf(agentList: UsageAgent[], p: UsageProgress): ProgressDot[] {
+  const rows = agentList.filter(
+    a =>
+      isRunningAgent(a) ||
+      (a.startedAt !== undefined && p.startedAt !== undefined && a.startedAt >= p.startedAt),
+  )
+  rows.sort((a, b) => (a.startedAt ?? Infinity) - (b.startedAt ?? Infinity))
+  return rows.map(a => ({
+    status: a.status,
+    color: a.model ? modelInfo(a.model).color : 'cyan',
+  }))
+}
+
+const isActive = (p: UsageProgress, dots: ProgressDot[]) =>
+  p.state === 'running' || p.waiting !== undefined || dots.some(d => !FINAL.includes(d.status))
+
+// 動きがあるあいだだけ点滅タイマーを回す
+async function syncBlink($: Engine) {
+  const p = await read($, progress)
+  const dots = dotsOf(await read($, agents), p)
+  if (isActive(p, dots)) {
+    if (!blinkTimer) blinkTimer = $.clock.every(600, () => { void tickBlink($) })
+    return
+  }
+  if (blinkTimer) {
+    blinkTimer.cancel()
+    blinkTimer = undefined
+  }
+  if (!(await read($, blink))) await update($, blink, () => true)
+}
+
+async function tickBlink($: Engine) {
+  const p = await read($, progress)
+  const dots = dotsOf(await read($, agents), p)
+  if (!isActive(p, dots)) {
+    await syncBlink($)
+    return
+  }
+  await update($, blink, b => !b)
+}
+
+// ステータス行（ピン留め）を出す。StatusLine 側で描けているときは何もしない
+async function pushStatus($: Engine) {
+  if (drawsStatusLine) return
+  const base = statusLine(await read($, limits), await $.clock.now())
+  const p = await read($, progress)
+  const dots = dotsOf(await read($, agents), p)
+  const prog = plainText(segments(p, dots, true, 60))
+  const text = base && prog ? `${base} │ ${prog}` : base || prog || undefined
+  $.ui.status(text)
+}
+
 async function refresh($: Engine) {
   const u = await $.session.usage()
   const list = normalize(u.rateLimits)
   await update($, limits, () => list)
-  $.ui.status(statusLine(list, await $.clock.now()))
+  await pushStatus($)
 }
 
 // 5h がしきい値（95/97）以上で、まだ止めていない枠なら止める（その枠を記録して StopInfo を返す）
@@ -438,11 +506,13 @@ export const register: Register = (on, options) => {
       void (async () => {
         const t = await $.clock.now()
         await update($, nowAtom, () => t)
-        $.ui.status(statusLine(await read($, limits), t))
+        await pushStatus($)
         await refreshModel($)
         await syncAgents($, false)
+        await syncBlink($)
       })()
     })
+    await syncBlink($)
 
     return next(e)
   })
@@ -450,7 +520,7 @@ export const register: Register = (on, options) => {
   on('session.measure', async ($, e, next) => {
     const list = normalize(e.rateLimits)
     await update($, limits, () => list)
-    $.ui.status(statusLine(list, await $.clock.now()))
+    await pushStatus($)
     await notifyHigh($, list)
 
     return next(e)
@@ -485,8 +555,20 @@ export const register: Register = (on, options) => {
       }))
     }
     await syncAgents($, false)
+    await syncBlink($)
+    await pushStatus($)
 
     return out
+  })
+
+  // メインのターンが始まったら進捗を作り直す
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId) return next(e)
+    const t = await $.clock.now()
+    await update($, progress, () => startTurn(t))
+    await syncBlink($)
+    await pushStatus($)
+    return next(e)
   })
 
   // 5h が上限に近いとき、次のツール呼び出しを止めて作業を区切らせる（枠ごとに 1 回）
@@ -500,7 +582,13 @@ export const register: Register = (on, options) => {
       }
     }
     const id = e.agentId
-    if (!id) return next(e)
+    if (!id) {
+      const t = await $.clock.now()
+      await update($, progress, p => noteTool(p, e.tool, t))
+      await syncBlink($)
+      await pushStatus($)
+      return next(e)
+    }
     await setTool($, id, e.tool)
     const ran = await next(e)
     await setTool($, id, undefined)
@@ -510,6 +598,11 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     await syncAgents($, false)
+    if (!e.agentId) {
+      await update($, progress, p => finishTurn(p, e.reason, e.durationMs))
+    }
+    await syncBlink($)
+    await pushStatus($)
     if (!e.agentId && !e.isAborted && e.durationMs >= LONG_TURN_MS) {
       await announce(
         $,
@@ -518,6 +611,23 @@ export const register: Register = (on, options) => {
       )
     }
 
+    return next(e)
+  })
+
+  // 操作待ちの表示。idle になってもターンが running のままなら done にする（turn.complete の聞き逃し対策）
+  on('session.state', async ($, e, next) => {
+    if (e.status === 'waiting') {
+      await update($, progress, p => setWaiting(p, e.waitingFor ?? 'input needed'))
+    } else if (e.status === 'busy') {
+      await update($, progress, p => setWaiting(p, undefined))
+    } else {
+      await update($, progress, p => {
+        const q = setWaiting(p, undefined)
+        return q.state === 'running' ? { ...q, state: 'done' as const } : q
+      })
+    }
+    await syncBlink($)
+    await pushStatus($)
     return next(e)
   })
 
@@ -534,12 +644,59 @@ export const register: Register = (on, options) => {
 
   // その人が閉じたら覚える（再読み込みで勝手に開き直さない）。プラグインの入れ替え（unload）は閉じたうちに入れない
   on('ui.close', async ($, e, next) => {
-    if (e.id === PANE && e.origin === 'person') { await $.store.set('paneClosed', true); pendingOpen = false }
+    if (e.id === PANE && e.origin.kind === 'person') { await $.store.set('paneClosed', true); pendingOpen = false }
     return next(e)
   })
 
   on('command.run', { command: 'usage-meter' }, openPane)
   on('command.run', { command: 'um' }, openPane)
+
+  // 端末のステータス行。色と本物の点滅で進捗を描く（描画フックの中では update を呼ばない）
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    // 本人の statusLine コマンドがある／組織管理／行の余裕が無いときは手を出さず、ピン留め表示に戻す
+    if (e.props.text !== null || e.props.isManaged || e.props.maxRows < 1) {
+      if (drawsStatusLine) {
+        drawsStatusLine = false
+        void pushStatus($)
+      }
+      return next(e)
+    }
+    if (!drawsStatusLine) {
+      drawsStatusLine = true
+      $.ui.status(undefined) // 二重表示にしない
+    }
+    const { Box, Text } = $.ui.resolve(e)
+    const list = await read($, limits)
+    const stamp = await read($, nowAtom) // 30 秒ごとの再描画の購読を兼ねる
+    const p = await read($, progress)
+    const isOn = await read($, blink)
+    const dots = dotsOf(await read($, agents), p)
+    const base = statusLine(list, stamp > 0 ? stamp : await $.clock.now()) ?? ''
+    const SEP = '  │  '
+    const budget = e.props.columns - colWidth(base) - colWidth(SEP) - 2
+    const segs = segments(p, dots, isOn, budget)
+    return (
+      <Box>
+        <Text wrap="truncate-end">
+          <Text color="warning">{base}</Text>
+          {segs.length > 0 && <Text dimColor>{SEP}</Text>}
+          {segs.map((s, i) =>
+            s.tone === 'dim' ? (
+              <Text key={String(i)} dimColor>{s.text}</Text>
+            ) : s.tone === 'ok' ? (
+              <Text key={String(i)} color="#4ade80">{s.text}</Text>
+            ) : s.tone === 'bad' ? (
+              <Text key={String(i)} color="#f87171">{s.text}</Text>
+            ) : isOn ? (
+              <Text key={String(i)} bold color={s.color ?? '#38bdf8'}>{s.text}</Text>
+            ) : (
+              <Text key={String(i)} dimColor>{s.text}</Text>
+            ),
+          )}
+        </Text>
+      </Box>
+    )
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button } = $.ui.resolve(e)

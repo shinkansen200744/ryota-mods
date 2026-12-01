@@ -40,6 +40,22 @@ export type UsageAutoStop = {
   lastPct?: number
 }
 
+/** ステータス行の右側に出す「いまの進捗」 */
+export type UsageProgress = {
+  /** none=まだターンなし / running=メインのターン実行中 / done / aborted / error */
+  state: 'none' | 'running' | 'done' | 'aborted' | 'error'
+  /** 通った工程（初めて通った順）と、その工程のツール呼び出し回数 */
+  trail: { label: string; count: number }[]
+  /** いまの工程のラベル（trail のどれか）。ターン開始直後でツール未使用なら無し＝「考え中」 */
+  current?: string
+  /** 人の操作待ちのときの表示（'許可待ち' | '入力待ち'）。待っていなければ無し */
+  waiting?: string
+  /** メインのターンが始まった時刻（ms） */
+  startedAt?: number
+  /** 終わったターンの長さ（ms） */
+  durationMs?: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'usage-meter': {
@@ -55,6 +71,10 @@ declare module 'claude-code' {
       autoStop: Shaped<UsageAutoStop>
       /** 自動ストップのしきい値（95 か 97） */
       stopPct: Shaped<number>
+      /** いまの進捗（ステータス行の右側） */
+      progress: Shaped<UsageProgress>
+      /** 点滅の表（true=点灯） */
+      blink: Shaped<boolean>
     }
   }
 }
