@@ -13,7 +13,8 @@ import {
   setWaiting,
   startTurn,
 } from './progress'
-import type { ProgressDot } from './progress'
+import { etaText } from './progress'
+import type { EtaFile, ProgressDot } from './progress'
 
 type Engine = EngineInterface
 
@@ -289,6 +290,42 @@ function dotsOf(agentList: UsageAgent[], p: UsageProgress): ProgressDot[] {
   }))
 }
 
+// 作業の目安ファイル。描画のたびには読まず、点滅タイマーの中で 2 秒に 1 回だけ非同期に読む（読めない・不正は黙って無視）
+const ETA_REL = '.claude/usage-meter-eta.json'
+const ETA_CACHE_MS = 2000
+let etaCache: EtaFile | undefined
+let etaReadAt = 0
+let etaReading = false
+
+async function refreshEta($: Engine) {
+  if (etaReading) return
+  const t = await $.clock.now()
+  if (t - etaReadAt < ETA_CACHE_MS) return
+  etaReading = true
+  etaReadAt = t
+  try {
+    const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+    if (!home) {
+      etaCache = undefined
+      return
+    }
+    const j: unknown = JSON.parse(await $.fs.read(`${home.split('\\').join('/')}/${ETA_REL}`))
+    etaCache = j !== null && typeof j === 'object' ? (j as EtaFile) : undefined
+  } catch {
+    etaCache = undefined
+  } finally {
+    etaReading = false
+  }
+}
+
+// いまの目安の表示（メインが動いている／サブ待ちのときだけ）
+function etaFor(p: UsageProgress, dots: ProgressDot[], now: number) {
+  const active =
+    p.state === 'running' ||
+    (p.state === 'done' && dots.some(d => !FINAL.includes(d.status)))
+  return active ? etaText(etaCache, p.startedAt, now) : undefined
+}
+
 const isActive = (p: UsageProgress, dots: ProgressDot[]) =>
   p.state === 'running' || p.waiting !== undefined || dots.some(d => !FINAL.includes(d.status))
 
@@ -314,16 +351,21 @@ async function tickBlink($: Engine) {
     await syncBlink($)
     return
   }
+  await refreshEta($)
   await update($, blink, b => !b)
 }
 
 // ステータス行（ピン留め）を出す。StatusLine 側で描けているときは何もしない
 async function pushStatus($: Engine) {
-  if (drawsStatusLine) return
+  // 端末の StatusLine に描けているあいだは、ピン留めを毎回外す（二重表示にしない）
+  if (drawsStatusLine) {
+    $.ui.status(undefined)
+    return
+  }
   const base = statusLine(await read($, limits), await $.clock.now())
   const p = await read($, progress)
   const dots = dotsOf(await read($, agents), p)
-  const prog = plainText(segments(p, dots, true, 60))
+  const prog = plainText(segments(p, dots, true, 60, etaFor(p, dots, await $.clock.now())))
   const text = base && prog ? `${base} │ ${prog}` : base || prog || undefined
   $.ui.status(text)
 }
@@ -663,7 +705,8 @@ export const register: Register = (on, options) => {
     }
     if (!drawsStatusLine) {
       drawsStatusLine = true
-      $.ui.status(undefined) // 二重表示にしない
+      // ピン留めを外すのは描画の外で行う（描画フックの中からでは外れなかった）
+      $.clock.after(0, () => { void pushStatus($) })
     }
     const { Box, Text } = $.ui.resolve(e)
     const list = await read($, limits)
@@ -674,7 +717,7 @@ export const register: Register = (on, options) => {
     const base = statusLine(list, stamp > 0 ? stamp : await $.clock.now()) ?? ''
     const SEP = '  │  '
     const budget = e.props.columns - colWidth(base) - colWidth(SEP) - 2
-    const segs = segments(p, dots, isOn, budget)
+    const segs = segments(p, dots, isOn, budget, etaFor(p, dots, await $.clock.now()))
     return (
       <Box>
         <Text wrap="truncate-end">
@@ -683,6 +726,8 @@ export const register: Register = (on, options) => {
           {segs.map((s, i) =>
             s.tone === 'dim' ? (
               <Text key={String(i)} dimColor>{s.text}</Text>
+            ) : s.tone === 'plain' ? (
+              <Text key={String(i)}>{s.text}</Text>
             ) : s.tone === 'ok' ? (
               <Text key={String(i)} color="#4ade80">{s.text}</Text>
             ) : s.tone === 'bad' ? (

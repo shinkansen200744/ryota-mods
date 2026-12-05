@@ -64,7 +64,7 @@ export function setWaiting(p: UsageProgress, waitingFor: string | undefined): Us
 }
 
 export type ProgressDot = { status: string; color?: string }
-export type Seg = { text: string; tone: 'dim' | 'now' | 'ok' | 'bad'; color?: string }
+export type Seg = { text: string; tone: 'dim' | 'plain' | 'now' | 'ok' | 'bad'; color?: string }
 
 export const plainText = (segs: Seg[]) => segs.map(s => s.text).join('')
 
@@ -101,28 +101,37 @@ function dotSegs(dots: ProgressDot[], isBlinkOn: boolean): Seg[] {
 // 工程の並び。items は先頭から順に「通った工程」…最後が「いまの項目」
 type Item = { label: string; count?: number; tone: Seg['tone']; mark?: string }
 
+// いつも出しておく工程（この順）。ほかの工程は使ったときだけ後ろに足す
+export const STEPS = ['考え中', '調査', '編集', '実行', '依頼']
+
 function itemsOf(p: UsageProgress, hasRunningDot: boolean, isBlinkOn: boolean): Item[] {
   const dot = isBlinkOn ? '●' : '○'
-  if (p.state === 'none') return []
-  const past: Item[] = p.trail.map(t => ({ label: t.label, count: t.count, tone: 'dim' }))
-  if (p.state === 'running') {
-    if (p.waiting !== undefined) return [...past, { label: p.waiting, tone: 'now', mark: dot }]
-    if (p.trail.length === 0) return [{ label: '考え中', tone: 'now', mark: dot }]
-    const cur = p.current ?? p.trail[p.trail.length - 1]!.label
-    return p.trail.map(t =>
-      t.label === cur
-        ? { label: t.label, count: t.count, tone: 'now', mark: dot }
-        : { label: t.label, count: t.count, tone: 'dim' },
-    )
-  }
-  if (p.waiting !== undefined) return [...past, { label: p.waiting, tone: 'now', mark: dot }]
+  const isRunning = p.state === 'running'
+  const isThinking = isRunning && p.trail.length === 0
+  const cur =
+    isRunning && p.waiting === undefined
+      ? isThinking
+        ? '考え中'
+        : (p.current ?? p.trail[p.trail.length - 1]!.label)
+      : undefined
+  const extra = p.trail.map(t => t.label).filter(l => !STEPS.includes(l))
+  // 通った工程はふつうの濃さ＋回数、まだの工程は薄く、いまの工程は点滅
+  const steps: Item[] = [...STEPS, ...extra].map(label => {
+    const t = p.trail.find(x => x.label === label)
+    const visited = t !== undefined || (label === '考え中' && p.state !== 'none')
+    const base: Item = { label, tone: visited ? 'plain' : 'dim' }
+    if (t) base.count = t.count
+    return label === cur ? { ...base, tone: 'now', mark: dot } : base
+  })
+  if (p.waiting !== undefined) return [...steps, { label: p.waiting, tone: 'now', mark: dot }]
+  if (p.state === 'none' || isRunning) return steps
   if (p.state === 'done') {
-    if (hasRunningDot) return [...past, { label: 'サブ待ち', tone: 'now', mark: dot }]
+    if (hasRunningDot) return [...steps, { label: 'サブ待ち', tone: 'now', mark: dot }]
     const time = p.durationMs !== undefined ? ` ${durationText(p.durationMs)}` : ''
-    return [...past, { label: `完了${time}`, tone: 'ok', mark: '✓' }]
+    return [...steps, { label: `完了${time}`, tone: 'ok', mark: '✓' }]
   }
-  if (p.state === 'aborted') return [...past, { label: '中断', tone: 'dim', mark: '■' }]
-  return [...past, { label: 'エラー', tone: 'bad', mark: '✗' }]
+  if (p.state === 'aborted') return [...steps, { label: '中断', tone: 'dim', mark: '■' }]
+  return [...steps, { label: 'エラー', tone: 'bad', mark: '✗' }]
 }
 
 function itemSegs(items: Item[], withCount: boolean, folded: boolean): Seg[] {
@@ -137,22 +146,63 @@ function itemSegs(items: Item[], withCount: boolean, folded: boolean): Seg[] {
   return out
 }
 
+// 作業の目安時間（~/.claude/usage-meter-eta.json の中身）
+export type EtaFile = { minutes?: number; step?: number; steps?: number; setAt?: string }
+export type Eta = { text: string; short: string; tone: 'plain' | 'bad' }
+
+const ETA_MAX_AGE_MS = 3 * 3_600_000
+const ETA_GRACE_MS = 5_000
+
+// 残り時間の文字。出さない条件（未設定・前のターンのもの・古い）なら undefined
+export function etaText(
+  eta: EtaFile | undefined,
+  turnStartedAt: number | undefined,
+  now: number,
+): Eta | undefined {
+  if (!eta || turnStartedAt === undefined) return undefined
+  const { minutes, step, steps, setAt } = eta
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return undefined
+  if (typeof setAt !== 'string') return undefined
+  const t = Date.parse(setAt)
+  if (Number.isNaN(t)) return undefined
+  if (t < turnStartedAt - ETA_GRACE_MS || now - t > ETA_MAX_AGE_MS) return undefined
+  const remainMs = minutes * 60_000 - (now - t)
+  if (remainMs <= 0) {
+    const over = Math.max(1, Math.floor(-remainMs / 60_000))
+    return { text: `目安超過 +${over}分`, short: `超過+${over}分`, tone: 'bad' }
+  }
+  if (remainMs < 60_000) return { text: '目安 まもなく', short: 'まもなく', tone: 'plain' }
+  const m = Math.ceil(remainMs / 60_000)
+  const stepText =
+    Number.isInteger(step) && Number.isInteger(steps) && steps! >= 1 && step! >= 0
+      ? ` ${step}/${steps}`
+      : ''
+  return { text: `目安 残り約${m}分${stepText}`, short: `残り${m}分`, tone: 'plain' }
+}
+
 export function segments(
   p: UsageProgress,
   dots: ProgressDot[],
   isBlinkOn: boolean,
   budget: number,
+  eta?: Eta,
 ): Seg[] {
   if (budget < 8) return []
   const hasRunningDot = dots.some(d => !FINAL.includes(d.status))
   const items = itemsOf(p, hasRunningDot, isBlinkOn)
   const dseg = dotSegs(dots, isBlinkOn)
+  // 目安は先頭に付ける。幅が足りないときは最後まで残す（最悪は短縮形）
+  let etaPre: Seg[] = eta ? [{ text: eta.text, tone: eta.tone }, { text: '  ', tone: 'dim' }] : []
   const build = (its: Item[], withCount: boolean, folded: boolean, withDots: boolean): Seg[] => {
     const main = itemSegs(its, withCount, folded)
-    if (!withDots || dseg.length === 0) return main
-    return main.length > 0 ? [...main, { text: '  ', tone: 'dim' }, ...dseg] : dseg
+    if (!withDots || dseg.length === 0) return [...etaPre, ...main]
+    return [...etaPre, ...(main.length > 0 ? [...main, { text: '  ', tone: 'dim' as const }, ...dseg] : dseg)]
   }
-  const fits = (s: Seg[]) => colWidth(plainText(s)) <= budget
+  // 畳むときも「いまの工程」は必ず残す
+  const hasNow = items.some(it => it.tone === 'now')
+  const fits = (s: Seg[]) =>
+    colWidth(plainText(s)) <= budget &&
+    (!hasNow || s.some(x => x.tone === 'now' && x.text !== '●' && x.text !== '○'))
 
   // 1. 全部
   let segs = build(items, true, false, true)
@@ -173,8 +223,17 @@ export function segments(
     if (fits(segs)) return segs
   }
   // 5. いまの項目だけ
-  segs = build(items.slice(-1), false, false, false)
+  segs = build([items.find(it => it.tone === 'now') ?? items[items.length - 1]!].filter(Boolean), false, false, false)
   if (fits(segs)) return segs
+  // 6. 目安を短縮形にして、いまの項目だけ
+  if (eta) {
+    etaPre = [{ text: eta.short, tone: eta.tone }, { text: '  ', tone: 'dim' }]
+    segs = build([items.find(it => it.tone === 'now') ?? items[items.length - 1]!].filter(Boolean), false, false, false)
+    if (fits(segs)) return segs
+    // 7. 目安だけ
+    const only: Seg[] = [{ text: eta.short, tone: eta.tone }]
+    if (!hasNow && colWidth(eta.short) <= budget) return only
+  }
   // 項目が無い（none）でサブの印だけが長い場合も含め、収まらなければ空
   return []
 }

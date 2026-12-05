@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
   colWidth,
+  etaText,
   finishTurn,
   noteTool,
   phaseOf,
@@ -53,29 +54,29 @@ const text = (...a: Parameters<typeof segments>) => plainText(segments(...a))
 
 test('進捗: 表示の文字列', async () => {
   const p = run()
-  expect(text(p, [], true, 80)).toBe('調査 12 › 編集 3 › ● 実行 2')
-  expect(text(p, [], false, 80)).toBe('調査 12 › 編集 3 › ○ 実行 2')
-  expect(text(startTurn(NOW), [], true, 80)).toBe('● 考え中')
+  expect(text(p, [], true, 80)).toBe('考え中 › 調査 12 › 編集 3 › ● 実行 2 › 依頼')
+  expect(text(p, [], false, 80)).toBe('考え中 › 調査 12 › 編集 3 › ○ 実行 2 › 依頼')
+  expect(text(startTurn(NOW), [], true, 80)).toBe('● 考え中 › 調査 › 編集 › 実行 › 依頼')
   expect(text(setWaiting(p, 'permission prompt'), [], true, 80)).toBe(
-    '調査 12 › 編集 3 › 実行 2 › ● 許可待ち',
+    '考え中 › 調査 12 › 編集 3 › 実行 2 › 依頼 › ● 許可待ち',
   )
   expect(text(setWaiting(p, 'dialog open'), [], true, 80)).toMatch(/● 入力待ち$/)
   expect(text(finishTurn(p, 'answer', 83_000), [], true, 80)).toBe(
-    '調査 12 › 編集 3 › 実行 2 › ✓ 完了 1分23秒',
+    '考え中 › 調査 12 › 編集 3 › 実行 2 › 依頼 › ✓ 完了 1分23秒',
   )
   expect(text(finishTurn(p, 'aborted', 1), [], true, 80)).toMatch(/■ 中断$/)
   expect(text(finishTurn(p, 'error', 1), [], true, 80)).toMatch(/✗ エラー$/)
-  expect(text({ state: 'none', trail: [] }, [], true, 80)).toBe('')
+  expect(text({ state: 'none', trail: [] }, [], true, 80)).toBe('考え中 › 調査 › 編集 › 実行 › 依頼')
 })
 
 test('進捗: サブエージェントの印と、サブ待ち', async () => {
   const dots = [{ status: 'completed' }, { status: 'running' }, { status: 'running' }]
   const p = finishTurn(noteTool(startTurn(NOW), 'Agent', NOW), 'answer', 5000)
-  expect(text(p, dots, true, 80)).toBe('依頼 1 › ● サブ待ち  サブ ✓●● 1/3')
-  expect(text(p, dots, false, 80)).toBe('依頼 1 › ○ サブ待ち  サブ ✓○○ 1/3')
-  expect(text({ state: 'none', trail: [] }, dots, true, 80)).toBe('サブ ✓●● 1/3')
+  expect(text(p, dots, true, 80)).toBe('考え中 › 調査 › 編集 › 実行 › 依頼 1 › ● サブ待ち  サブ ✓●● 1/3')
+  expect(text(p, dots, false, 80)).toBe('考え中 › 調査 › 編集 › 実行 › 依頼 1 › ○ サブ待ち  サブ ✓○○ 1/3')
+  expect(text({ state: 'none', trail: [] }, dots, true, 80)).toBe('考え中 › 調査 › 編集 › 実行 › 依頼  サブ ✓●● 1/3')
   const many = Array.from({ length: 15 }, () => ({ status: 'failed' }))
-  expect(text({ state: 'none', trail: [] }, many, true, 80)).toBe(`サブ ${'✗'.repeat(12)}+3 0/15`)
+  expect(text({ state: 'none', trail: [] }, many, true, 80)).toMatch(/サブ ✗{12}\+3 0\/15$/)
 })
 
 test('進捗: 幅に必ず収まり、古い工程から畳まれる', async () => {
@@ -86,8 +87,9 @@ test('進捗: 幅に必ず収まり、古い工程から畳まれる', async () 
     expect(colWidth(t) <= budget).toBe(true)
     if (budget < 8) expect(t).toBe('')
   }
-  expect(text(p, [], true, 22)).toBe('… › 編集 3 › ● 実行 2')
-  expect(text(p, [], true, 10)).toBe('… › ● 実行')
+  expect(text(p, [], true, 22)).toBe('… › ● 実行 2 › 依頼')
+  expect(text(noteTool(p, 'Read', NOW), [], true, 12)).toMatch(/● 調査/)
+  expect(text(p, [], true, 10)).toMatch(/● 実行/)
 })
 
 const LINE = {
@@ -115,9 +117,10 @@ test('進捗: 端末のステータス行に今の工程が出る', async ($, on
   expect(pins[pins.length - 1]).toMatch(/調査 1 › ● 編集 1/)
 
   const ui = await $.ui.mount(LINE as never)
-  expect(await ui.find({ type: 'Text', text: /編集 1/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /● 編集 1/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /調査 1/ })).toBeDefined()
-  // 自分で描けたらピン留めは外す（二重に出さない）
+  // 自分で描けたら、次の出来事でピン留めを外す（二重に出さない）
+  await $.tool.call({ tool: 'Bash', input: {} } as never)
   expect(pins[pins.length - 1]).toBeUndefined()
   await ui.unmount()
 })
@@ -137,4 +140,42 @@ test('進捗: 本人の statusLine コマンドがあるときは自分の行を
   expect(await ui.find({ type: 'Text', text: /engine/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /考え中/ })).toBeUndefined()
   await ui.unmount()
+})
+
+const iso = (ms: number) => new Date(ms).toISOString()
+
+test('目安: 出す条件と文字', async () => {
+  const eta = { minutes: 10, step: 2, steps: 3, setAt: iso(NOW) }
+  // 未設定・開始前
+  expect(etaText(undefined, NOW, NOW)).toBeUndefined()
+  expect(etaText(eta, undefined, NOW)).toBeUndefined()
+  // 前のターンのもの（ターン開始より 5 秒以上前）
+  expect(etaText(eta, NOW + 6000, NOW)).toBeUndefined()
+  expect(etaText(eta, NOW + 4000, NOW)?.text).toBe('目安 残り約10分 2/3')
+  // 3 時間より古い
+  expect(etaText(eta, NOW, NOW + 3 * 3_600_000 + 1)).toBeUndefined()
+  // 残りあり（切り上げ）
+  expect(etaText(eta, NOW, NOW + 3 * 60_000 + 1000)?.text).toBe('目安 残り約7分 2/3')
+  // step 無し
+  expect(etaText({ minutes: 10, setAt: iso(NOW) }, NOW, NOW + 4 * 60_000)?.text).toBe('目安 残り約6分')
+  // まもなく
+  expect(etaText(eta, NOW, NOW + 9.5 * 60_000)?.text).toBe('目安 まもなく')
+  // 超過
+  const over = etaText(eta, NOW, NOW + 12 * 60_000)
+  expect(over?.text).toBe('目安超過 +2分')
+  expect(over?.tone).toBe('bad')
+  // 不正
+  expect(etaText({ minutes: -1, setAt: iso(NOW) }, NOW, NOW)).toBeUndefined()
+  expect(etaText({ minutes: 5, setAt: 'x' }, NOW, NOW)).toBeUndefined()
+})
+
+test('目安: 進捗の先頭に付き、狭くても最後まで残る', async () => {
+  const eta = etaText({ minutes: 10, step: 2, steps: 3, setAt: iso(NOW) }, NOW, NOW + 4 * 60_000)
+  const p = run()
+  expect(text(p, [], true, 100, eta)).toBe('目安 残り約6分 2/3  考え中 › 調査 12 › 編集 3 › ● 実行 2 › 依頼')
+  const narrow = text(p, [], true, 28, eta)
+  expect(narrow).toContain('目安 残り約6分 2/3')
+  expect(narrow).toContain('実行')
+  const tiny = text(p, [], true, 16, eta)
+  expect(tiny).toBe('残り6分  ● 実行')
 })
